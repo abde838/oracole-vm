@@ -1,0 +1,53 @@
+name: crear-vm
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+jobs:
+  intentar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Instalar OCI CLI
+        run: pip install oci-cli
+
+      - name: Configurar OCI
+        env:
+          OCIKEY: ${{ secrets.OCIKEY }}
+          OCIUSER: ${{ secrets.OCIUSER }}
+          OCITENANCY: ${{ secrets.OCITENANCY }}
+          OCIFINGERPRINT: ${{ secrets.OCIFINGERPRINT }}
+        run: |
+          mkdir -p ~/.oci
+          echo "$OCIKEY" > ~/.oci/key.pem
+          chmod 600 ~/.oci/key.pem
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=$OCIUSER
+          fingerprint=$OCIFINGERPRINT
+          tenancy=$OCITENANCY
+          region=eu-madrid-1
+          key_file=$HOME/.oci/key.pem
+          EOF
+
+      - name: Intentar crear la VM
+        env:
+          T: ${{ secrets.OCITENANCY }}
+          SUBNET: ${{ secrets.OCISUBNET }}
+          SSH: ${{ secrets.OCISSH }}
+        run: |
+          EXISTE=$(oci compute instance list --compartment-id "$T" --display-name tienda --all | grep -Ec '"lifecycle-state": "(RUNNING|PROVISIONING|STARTING)"' || true)
+          if [ "$EXISTE" != "0" ]; then echo "Ya existe la VM"; exit 0; fi
+
+          AD=$(oci iam availability-domain list --query 'data[0].name' --raw-output)
+          echo "$SSH" > clave.pub
+          echo '{"ocpus":1,"memoryInGBs":6}' > shape.json
+
+          IMG_A1=$(oci compute image list --compartment-id "$T" --operating-system "Oracle Linux" --shape VM.Standard.A1.Flex --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output)
+          oci compute instance launch --compartment-id "$T" --availability-domain "$AD" --shape VM.Standard.A1.Flex --shape-config file://shape.json --image-id "$IMG_A1" --subnet-id "$SUBNET" --assign-public-ip true --ssh-authorized-keys-file clave.pub --display-name tienda && exit 0
+
+          IMG_X86=$(oci compute image list --compartment-id "$T" --operating-system "Oracle Linux" --shape VM.Standard.E2.1.Micro --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output)
+          oci compute instance launch --compartment-id "$T" --availability-domain "$AD" --shape VM.Standard.E2.1.Micro --image-id "$IMG_X86" --subnet-id "$SUBNET" --assign-public-ip true --ssh-authorized-keys-file clave.pub --display-name tienda && exit 0
+
+          echo "Sin capacidad, se reintenta en 5 minutos"
+          exit 0
