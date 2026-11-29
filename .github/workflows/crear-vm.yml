@@ -4,9 +4,18 @@ on:
     - cron: '*/5 * * * *'
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: crear-vm
+  cancel-in-progress: false
+
 jobs:
   intentar:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Instalar OCI CLI
         run: pip install oci-cli
@@ -21,33 +30,43 @@ jobs:
           mkdir -p ~/.oci
           echo "$OCIKEY" > ~/.oci/key.pem
           chmod 600 ~/.oci/key.pem
-          cat > ~/.oci/config <<EOF
-          [DEFAULT]
-          user=$OCIUSER
-          fingerprint=$OCIFINGERPRINT
-          tenancy=$OCITENANCY
-          region=eu-madrid-1
-          key_file=$HOME/.oci/key.pem
-          EOF
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=eu-madrid-1\nkey_file=%s\n' \
+            "$OCIUSER" "$OCIFINGERPRINT" "$OCITENANCY" "$HOME/.oci/key.pem" > ~/.oci/config
+          chmod 600 ~/.oci/config
 
-      - name: Intentar crear la VM
+      - name: Intentar crear las VMs
         env:
           T: ${{ secrets.OCITENANCY }}
           SUBNET: ${{ secrets.OCISUBNET }}
           SSH: ${{ secrets.OCISSH }}
+          GH_TOKEN: ${{ github.token }}
+          OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
         run: |
-          EXISTE=$(oci compute instance list --compartment-id "$T" --display-name tienda --all | grep -Ec '"lifecycle-state": "(RUNNING|PROVISIONING|STARTING)"' || true)
-          if [ "$EXISTE" != "0" ]; then echo "Ya existe la VM"; exit 0; fi
-
           AD=$(oci iam availability-domain list --query 'data[0].name' --raw-output)
           echo "$SSH" > clave.pub
           echo '{"ocpus":1,"memoryInGBs":6}' > shape.json
 
-          IMG_A1=$(oci compute image list --compartment-id "$T" --operating-system "Oracle Linux" --shape VM.Standard.A1.Flex --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output)
-          oci compute instance launch --compartment-id "$T" --availability-domain "$AD" --shape VM.Standard.A1.Flex --shape-config file://shape.json --image-id "$IMG_A1" --subnet-id "$SUBNET" --assign-public-ip true --ssh-authorized-keys-file clave.pub --display-name tienda && exit 0
+          crear() {
+            NOMBRE="$1"; SHAPE="$2"; CFG="$3"
+            EXISTE=$(oci compute instance list --compartment-id "$T" --display-name "$NOMBRE" --all 2>/dev/null | grep -Ec '"lifecycle-state": "(RUNNING|PROVISIONING|STARTING|STOPPED|STOPPING)"' || true)
+            if [ "$EXISTE" != "0" ]; then echo "$NOMBRE: ya existe"; return 0; fi
+            IMG=$(oci compute image list --compartment-id "$T" --operating-system "Oracle Linux" --shape "$SHAPE" --sort-by TIMECREATED --sort-order DESC --limit 1 --query 'data[0].id' --raw-output 2>/dev/null)
+            ARGS=(compute instance launch --compartment-id "$T" --availability-domain "$AD" --shape "$SHAPE" --image-id "$IMG" --subnet-id "$SUBNET" --assign-public-ip true --ssh-authorized-keys-file clave.pub --display-name "$NOMBRE")
+            if [ -n "$CFG" ]; then ARGS+=(--shape-config "$CFG"); fi
+            if OUT=$(oci "${ARGS[@]}" 2>&1); then echo "$NOMBRE: CREADA"; return 0; fi
+            if echo "$OUT" | grep -qi "capacity"; then echo "$NOMBRE: sin capacidad"
+            elif echo "$OUT" | grep -qi "TooManyRequests"; then echo "$NOMBRE: demasiadas peticiones"
+            elif echo "$OUT" | grep -qi "LimitExceeded"; then echo "$NOMBRE: limite alcanzado"
+            else echo "$NOMBRE: error"; echo "$OUT" | grep -E '"(code|message)"' | head -3 || true
+            fi
+            return 1
+          }
 
-          IMG_X86=$(oci compute image list --compartment-id "$T" --operating-system "Oracle Linux" --shape VM.Standard.E2.1.Micro --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output)
-          oci compute instance launch --compartment-id "$T" --availability-domain "$AD" --shape VM.Standard.E2.1.Micro --image-id "$IMG_X86" --subnet-id "$SUBNET" --assign-public-ip true --ssh-authorized-keys-file clave.pub --display-name tienda && exit 0
+          A=0; B=0
+          crear micro-amd VM.Standard.E2.1.Micro "" && A=1 || true
+          crear arm-6gb VM.Standard.A1.Flex "file://shape.json" && B=1 || true
 
-          echo "Sin capacidad, se reintenta en 5 minutos"
-          exit 0
+          if [ "$A" = "1" ] && [ "$B" = "1" ]; then
+            echo "Las dos máquinas existen. Desactivando el workflow."
+            gh workflow disable "$GITHUB_WORKFLOW" --repo "$GITHUB_REPOSITORY" || true
+          fi
