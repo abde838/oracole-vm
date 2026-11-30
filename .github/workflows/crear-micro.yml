@@ -1,0 +1,85 @@
+name: crear-micro
+on:
+  schedule:
+    - cron: '37 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: crear-micro
+  cancel-in-progress: false
+
+jobs:
+  intentar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    steps:
+      - name: Instalar OCI CLI
+        run: pip install oci-cli
+
+      - name: Configurar OCI
+        env:
+          OCIKEY: ${{ secrets.OCIKEY }}
+          OCIUSER: ${{ secrets.OCIUSER }}
+          OCITENANCY: ${{ secrets.OCITENANCY }}
+          OCIFINGERPRINT: ${{ secrets.OCIFINGERPRINT }}
+        run: |
+          mkdir -p ~/.oci
+          echo "$OCIKEY" > ~/.oci/key.pem
+          chmod 600 ~/.oci/key.pem
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=eu-madrid-1\nkey_file=%s\n' \
+            "$OCIUSER" "$OCIFINGERPRINT" "$OCITENANCY" "$HOME/.oci/key.pem" > ~/.oci/config
+          chmod 600 ~/.oci/config
+
+      - name: Buscar la VM (bucle de 5 horas)
+        env:
+          T: ${{ secrets.OCITENANCY }}
+          SUBNET: ${{ secrets.OCISUBNET }}
+          SSH: ${{ secrets.OCISSH }}
+          GH_TOKEN: ${{ github.token }}
+          OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
+          NOMBRE: micro-amd
+          SHAPE: VM.Standard.E2.1.Micro
+          CFG: ""
+          ESPERA_INICIAL: "75"
+        run: |
+          echo "$SSH" > clave.pub
+          hora() { date +%H:%M:%S; }
+          AD=$(oci iam availability-domain list --query 'data[0].name' --raw-output)
+
+          if oci compute instance list --compartment-id "$T" --display-name "$NOMBRE" --all 2>/dev/null \
+            | grep -Eq '"lifecycle-state": "(RUNNING|PROVISIONING|STARTING|STOPPED|STOPPING)"'; then
+            echo "$(hora) $NOMBRE: ya existe. Desactivando el workflow."
+            gh workflow disable "$GITHUB_WORKFLOW" --repo "$GITHUB_REPOSITORY" || true
+            exit 0
+          fi
+
+          IMG=""
+          for i in 1 2 3 4 5; do
+            IMG=$(oci compute image list --compartment-id "$T" --operating-system "Oracle Linux" --shape "$SHAPE" --sort-by TIMECREATED --sort-order DESC --limit 1 --query 'data[0].id' --raw-output 2>/dev/null)
+            if [ -n "$IMG" ]; then break; fi
+            sleep 20
+          done
+          if [ -z "$IMG" ]; then echo "$(hora) $NOMBRE: no se pudo obtener la imagen"; exit 1; fi
+
+          sleep "$ESPERA_INICIAL"
+          FIN=$((SECONDS + 19200))
+          while [ $SECONDS -lt $FIN ]; do
+            ARGS=(--no-retry compute instance launch --compartment-id "$T" --availability-domain "$AD" --shape "$SHAPE" --image-id "$IMG" --subnet-id "$SUBNET" --assign-public-ip true --ssh-authorized-keys-file clave.pub --display-name "$NOMBRE")
+            if [ -n "$CFG" ]; then ARGS+=(--shape-config "$CFG"); fi
+            if OUT=$(oci "${ARGS[@]}" 2>&1); then
+              echo "$(hora) $NOMBRE: CREADA. Desactivando el workflow."
+              gh workflow disable "$GITHUB_WORKFLOW" --repo "$GITHUB_REPOSITORY" || true
+              exit 0
+            fi
+            if echo "$OUT" | grep -qi "capacity"; then echo "$(hora) $NOMBRE: sin capacidad"
+            elif echo "$OUT" | grep -qi "TooManyRequests"; then echo "$(hora) $NOMBRE: demasiadas peticiones"
+            elif echo "$OUT" | grep -qi "LimitExceeded"; then echo "$(hora) $NOMBRE: limite alcanzado"
+            else echo "$(hora) $NOMBRE: error"; echo "$OUT" | grep -E '"(code|message)"' | head -3 || true
+            fi
+            sleep 145
+          done
+          echo "Fin del turno de 5 horas. La siguiente ejecución continúa."
